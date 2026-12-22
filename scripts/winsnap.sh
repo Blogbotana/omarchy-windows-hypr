@@ -65,17 +65,24 @@ geometry() {
 }
 
 # Hyprland's coordinates describe the client, excluding its server decorations.
+# Query exact live insets (left top right bottom) from border-axis-resize's wininsets command,
+# which handles CSD/hyprbars:no_bar windows (e.g. Brave) accurately without phantom 30px gaps.
 frame_insets() {
-  local decorations border=0 title=0
+  local raw il it ir ib decorations border=0 title=0
+  if raw=$(hyprctl wininsets "$addr" 2>/dev/null) && [[ $raw =~ ^([0-9]+)[[:space:]]+([0-9]+)[[:space:]]+([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
+    printf '%s %s %s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"
+    return 0
+  fi
   decorations=$(hyprctl -j decorations "address:$addr")
   if jq -e 'any(.[]; .decorationName == "Border")' <<<"$decorations" >/dev/null; then
     border=$(hyprctl -j getoption general:border_size | jq -r '.int // 0')
   fi
   if jq -e 'any(.[]; .decorationName == "Hyprbar")' <<<"$decorations" >/dev/null &&
-     hyprctl -j getoption plugin:hyprbars:enabled | jq -e '.bool == true' >/dev/null; then
+     hyprctl -j getoption plugin:hyprbars:enabled | jq -e '.bool == true' >/dev/null &&
+     ! jq -e 'any(.tags[]?; test("^pip\\*?$"))' <<<"$win" >/dev/null; then
     title=$(hyprctl -j getoption plugin:hyprbars:bar_height | jq -r '.int // 0')
   fi
-  printf '%s %s\n' "$border" "$title"
+  printf '%s %s %s %s\n' "$border" "$(( border + title ))" "$border" "$border"
 }
 
 absdiff() { local v=$(( $1 - $2 )); echo $(( v < 0 ? -v : v )); }
@@ -123,9 +130,10 @@ place() {  # place <состояние> [id монитора]
     dispatch "hl.dsp.window.fullscreen_state({window=$selector, internal=0, client=0, action=\"set\"})"
   fi
   dispatch "hl.dsp.window.float({window=$selector, action=\"on\"})"
-  read -r border title < <(frame_insets)
-  x=$(( x + border )) y=$(( y + border + title ))
-  w=$(( w - 2 * border )) h=$(( h - 2 * border - title ))
+  local il it ir ib
+  read -r il it ir ib < <(frame_insets)
+  x=$(( x + il )) y=$(( y + it ))
+  w=$(( w - il - ir )) h=$(( h - it - ib ))
   (( w > 0 && h > 0 )) || return 1
   geometry "$x" "$y" "$w" "$h"
   STATE=$1 PX=$x PY=$y PW=$w PH=$h
@@ -141,15 +149,16 @@ restore() {
   if [[ $RFLOAT == false ]]; then
     dispatch "hl.dsp.window.float({window=$selector, action=\"off\"})"
   else
-    local x=$RX y=$RY w=$RW h=$RH MX MY MW MH
+    local x=$RX y=$RY w=$RW h=$RH MX MY MW MH il it ir ib
+    read -r MX MY MW MH _ < <(mon_geom "$mon")
+    read -r il it ir ib < <(frame_insets)
     if (( w <= 0 || h <= 0 )); then
-      read -r MX MY MW MH _ < <(mon_geom "$mon")
-      w=$(( MW * 70 / 100 )) h=$(( MH * 75 / 100 ))
-      x=$(( MX + (MW - w) / 2 )) y=$(( MY + (MH - h) / 2 ))
+      w=$(( MW * 70 / 100 )) h=$(( (MH - it - ib) * 75 / 100 ))
+      x=$(( MX + (MW - w) / 2 )) y=$(( MY + it + (MH - it - ib - h) / 2 ))
     elif [[ $RMON != "$mon" ]]; then
-      read -r MX MY MW MH _ < <(mon_geom "$mon")
-      x=$(( MX + (MW - w) / 2 )) y=$(( MY + (MH - h) / 2 ))
+      x=$(( MX + (MW - w) / 2 )) y=$(( MY + it + (MH - it - ib - h) / 2 ))
     fi
+    (( y < MY + it )) && y=$(( MY + it ))
     geometry "$x" "$y" "$w" "$h"
   fi
   rm -f "$state_file"; exit 0
@@ -187,9 +196,9 @@ fi
 # восстанавливаем соответствующий STATE по геометрии.
 detect_snap() {
   [[ $(jq -r '.floating' <<<"$win") == true ]] || return 0
-  local MX MY MW MH _ border title hw hh s gx gy gw gh
+  local MX MY MW MH _ il it ir ib hw hh s gx gy gw gh
   read -r MX MY MW MH _ < <(mon_geom "$mon")
-  read -r border title < <(frame_insets)
+  read -r il it ir ib < <(frame_insets)
   hw=$(( MW / 2 )) hh=$(( MH / 2 ))
   for s in max TL TR BL BR L R; do
     case $s in
@@ -201,8 +210,8 @@ detect_snap() {
       BL)  gx=$MX          gy=$(( MY+hh )) gw=$hw          gh=$(( MH-hh )) ;;
       BR)  gx=$(( MX+hw )) gy=$(( MY+hh )) gw=$(( MW-hw )) gh=$(( MH-hh )) ;;
     esac
-    gx=$(( gx + border )) gy=$(( gy + border + title ))
-    gw=$(( gw - 2 * border )) gh=$(( gh - 2 * border - title ))
+    gx=$(( gx + il )) gy=$(( gy + it ))
+    gw=$(( gw - il - ir )) gh=$(( gh - it - ib ))
     if (( $(absdiff "$WX" "$gx") <= TOL && $(absdiff "$WY" "$gy") <= TOL &&
           $(absdiff "$WW" "$gw") <= TOL && $(absdiff "$WH" "$gh") <= TOL )); then
       STATE=$s PX=$gx PY=$gy PW=$gw PH=$gh

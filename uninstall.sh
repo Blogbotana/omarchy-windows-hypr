@@ -40,7 +40,7 @@ PY
 fi
 
 info "Removing installed modules, scripts, and plugin files"
-rm -f "$HYPR_DIR/winmode.lua" "$HYPR_DIR/winmode-bindings.lua" "$HYPR_DIR/scripts/winsnap.sh"
+rm -f "$HYPR_DIR/winmode.lua" "$HYPR_DIR/winmode-bindings.lua" "$HYPR_DIR/scripts/winsnap.sh" "$HYPR_DIR/scripts/winpop.sh"
 rm -rf "$HYPR_DIR/plugins/border-axis-resize"
 
 if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null 2>&1; then

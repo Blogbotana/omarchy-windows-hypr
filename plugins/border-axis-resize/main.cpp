@@ -2,11 +2,13 @@
 
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/event/EventBus.hpp>
+#include <hyprland/src/ipc/s1/S1.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/layout/target/Target.hpp>
 #include <hyprland/src/desktop/view/window/Window.hpp>
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
+#include <hyprland/src/workspace/HLWorkspace.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/state/MonitorState.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
@@ -26,16 +28,27 @@
 #include <fstream>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
-inline HANDLE              PHANDLE          = nullptr;
-inline CFunctionHook*      g_pBeginDragHook = nullptr;
-inline CFunctionHook*      g_pMoveMouseHook = nullptr;
-inline CFunctionHook*      g_pEndDragHook   = nullptr;
-inline CHyprSignalListener g_renderListener;
+inline HANDLE                      PHANDLE          = nullptr;
+inline CFunctionHook*              g_pBeginDragHook = nullptr;
+inline CFunctionHook*              g_pMoveMouseHook = nullptr;
+inline CFunctionHook*              g_pEndDragHook   = nullptr;
+inline SP<IPC::Socket1::SCommand>  g_pWinInsetsCmd  = nullptr;
+inline CHyprSignalListener         g_renderListener;
+inline CHyprSignalListener         g_moveWsListener;
+inline CHyprSignalListener         g_closeListener;
 
 using origBeginDragTarget_t = void (*)(Layout::CLayoutManager*, SP<Layout::ITarget>, eMouseBindMode, std::optional<Layout::eRectCorner>, bool);
 using origMoveMouse_t       = void (*)(Layout::CLayoutManager*, const Vector2D&);
 using origEndDragTarget_t   = bool (*)(Layout::CLayoutManager*);
+
+struct SWindowInsets {
+    double left   = 0.0;
+    double top    = 0.0;
+    double right  = 0.0;
+    double bottom = 0.0;
+};
 
 struct SPendingMoveRestore {
     bool                active    = false;
@@ -65,9 +78,51 @@ struct SEdgeSnapDrag {
     CBox                previewBox; // Slightly inset visual preview box (logical global coords)
 };
 
-static SPendingMoveRestore g_pendingRestore;
-static SEdgeSnapDrag       g_edgeSnap;
-static bool                s_inRestoreReentry = false;
+static SPendingMoveRestore                  g_pendingRestore;
+static SEdgeSnapDrag                        g_edgeSnap;
+static bool                                 s_inRestoreReentry = false;
+static std::unordered_map<uintptr_t, CBox>  g_preMinimizeBox;
+
+static SWindowInsets computeWindowInsets(PHLWINDOW w) {
+    if (!w)
+        return {};
+    const double border    = std::max(0, w->presentation().borderSize());
+    const CBox   clientBox = w->getWindowMainSurfaceBox();
+    const CBox   decoBox   = w->getWindowBoxUnified(Desktop::View::RESERVED_EXTENTS);
+
+    // RESERVED_EXTENTS already includes CHyprBorderDecoration (2px) as well as Hyprbar (30px when drawn).
+    // Use std::max(border, res*) so borderSize() is never double-counted.
+    const double resLeft   = std::max(0.0, clientBox.x - decoBox.x);
+    const double resTop    = std::max(0.0, clientBox.y - decoBox.y);
+    const double resRight  = std::max(0.0, (decoBox.x + decoBox.w) - (clientBox.x + clientBox.w));
+    const double resBottom = std::max(0.0, (decoBox.y + decoBox.h) - (clientBox.y + clientBox.h));
+
+    return {
+        std::round(std::max(border, resLeft)),
+        std::round(std::max(border, resTop)),
+        std::round(std::max(border, resRight)),
+        std::round(std::max(border, resBottom)),
+    };
+}
+
+static void setClientBoxGeom(Layout::CLayoutManager* mgr, SP<Layout::ITarget> tgt, PHLWINDOW w, const CBox& desiredClient) {
+    if (!mgr || !tgt || !w)
+        return;
+    const CBox   curTarget = tgt->position();
+    const CBox   curClient = w->getWindowMainSurfaceBox();
+    const double leftOff   = curClient.x - curTarget.x;
+    const double topOff    = curClient.y - curTarget.y;
+    const double extraW    = std::max(0.0, curTarget.w - curClient.w);
+    const double extraH    = std::max(0.0, curTarget.h - curClient.h);
+
+    const CBox newTargetBox = {
+        desiredClient.x - leftOff,
+        desiredClient.y - topOff,
+        desiredClient.w + extraW,
+        desiredClient.h + extraH,
+    };
+    mgr->setTargetGeom(newTargetBox, tgt);
+}
 
 static std::string winsnapDirPath() {
     const char* runtimeDir = std::getenv("XDG_RUNTIME_DIR");
@@ -164,10 +219,11 @@ static void prepareMoveAndSnap(SP<Layout::ITarget> target, bool exclusiveDeviceG
     if (!w)
         return;
 
-    const Vector2D    mouseNow  = g_pInputManager->getMouseCoordsInternal();
-    const CBox        clientBox = w->getWindowMainSurfaceBox();
-    const CBox        targetBox = target->position();
-    const std::string path      = winsnapStatePath(w);
+    const Vector2D      mouseNow  = g_pInputManager->getMouseCoordsInternal();
+    const CBox          clientBox = w->getWindowMainSurfaceBox();
+    const CBox          targetBox = target->position();
+    const SWindowInsets insets    = computeWindowInsets(w);
+    const std::string   path      = winsnapStatePath(w);
 
     g_edgeSnap.active     = true;
     g_edgeSnap.target     = target;
@@ -205,8 +261,12 @@ static void prepareMoveAndSnap(SP<Layout::ITarget> target, bool exclusiveDeviceG
                 g_pendingRestore.stateFile  = path;
 
                 if (rw > 50.0 && rh > 50.0) {
+                    double minClientY = ry;
+                    if (auto mon = w->m_monitor.lock(); mon) {
+                        minClientY = std::max(ry, monitorWorkBox(mon).y + insets.top);
+                    }
                     g_edgeSnap.origX   = std::round(rx);
-                    g_edgeSnap.origY   = std::round(ry);
+                    g_edgeSnap.origY   = std::round(minClientY);
                     g_edgeSnap.origW   = std::round(rw);
                     g_edgeSnap.origH   = std::round(rh);
                     g_edgeSnap.origMon = rmon;
@@ -220,9 +280,10 @@ static void prepareMoveAndSnap(SP<Layout::ITarget> target, bool exclusiveDeviceG
     }
 
     if (auto mon = w->m_monitor.lock(); mon && mon->m_size.x > 100 && mon->m_size.y > 100) {
-        if (targetBox.w >= mon->m_size.x * 0.94 && targetBox.h >= mon->m_size.y * 0.88) {
-            const double defW = std::round(mon->m_size.x * 0.70);
-            const double defH = std::round(mon->m_size.y * 0.75);
+        const CBox work = monitorWorkBox(mon);
+        if (targetBox.w >= work.w * 0.94 && (clientBox.h + insets.top + insets.bottom) >= work.h * 0.90) {
+            const double defW = std::round(work.w * 0.70);
+            const double defH = std::round((work.h - insets.top - insets.bottom) * 0.75);
 
             g_pendingRestore.active     = true;
             g_pendingRestore.target     = target;
@@ -234,8 +295,8 @@ static void prepareMoveAndSnap(SP<Layout::ITarget> target, bool exclusiveDeviceG
 
             g_edgeSnap.origW = defW;
             g_edgeSnap.origH = defH;
-            g_edgeSnap.origX = std::round(mon->m_position.x + (mon->m_size.x - defW) * 0.5);
-            g_edgeSnap.origY = std::round(mon->m_position.y + (mon->m_size.y - defH) * 0.5);
+            g_edgeSnap.origX = std::round(work.x + (work.w - defW) * 0.5);
+            g_edgeSnap.origY = std::max(work.y + insets.top, std::round(work.y + insets.top + (work.h - insets.top - insets.bottom - defH) * 0.5));
         }
     }
 }
@@ -374,31 +435,81 @@ static void applyEdgeSnapOnRelease(Layout::CLayoutManager* self, const SEdgeSnap
     if (mon->m_activeWorkspace && w->m_workspace != mon->m_activeWorkspace)
         w->moveToWorkspace(mon->m_activeWorkspace);
 
-    const CBox        curTarget = tgt->position();
-    const CBox        curClient = w->getWindowMainSurfaceBox();
-    const double      leftOff   = curClient.x - curTarget.x;
-    const double      topOff    = curClient.y - curTarget.y;
-    const double      extraW    = std::max(0.0, curTarget.w - curClient.w);
-    const double      extraH    = std::max(0.0, curTarget.h - curClient.h);
-
-    const double      border   = std::max(0, w->presentation().borderSize());
-    const SBoxExtents reserved = w->getFullWindowReservedArea();
-
-    const double px = std::round(snap.slotBox.x + border);
-    const double py = std::round(snap.slotBox.y + border + reserved.topLeft.y);
-    const double pw = std::round(snap.slotBox.w - 2.0 * border);
-    const double ph = std::round(snap.slotBox.h - 2.0 * border - reserved.topLeft.y - reserved.bottomRight.y);
+    const SWindowInsets insets = computeWindowInsets(w);
+    const double        px     = std::round(snap.slotBox.x + insets.left);
+    const double        py     = std::round(snap.slotBox.y + insets.top);
+    const double        pw     = std::round(snap.slotBox.w - insets.left - insets.right);
+    const double        ph     = std::round(snap.slotBox.h - insets.top - insets.bottom);
 
     if (pw <= 20.0 || ph <= 20.0)
         return;
 
-    const CBox newTargetBox = {px - leftOff, py - topOff, pw + extraW, ph + extraH};
-    self->setTargetGeom(newTargetBox, tgt);
+    setClientBoxGeom(self, tgt, w, CBox{px, py, pw, ph});
 
     if (Desktop::windowState())
         Desktop::windowState()->raise(w);
 
     saveWinsnapState(w, snap.zone, snap, px, py, pw, ph);
+}
+
+static void onWindowMoveToWorkspace(PHLWINDOW w, PHLWORKSPACE ws) {
+    if (!w || !ws || !w->isFloating())
+        return;
+
+    const uintptr_t key = reinterpret_cast<uintptr_t>(w.get());
+    if (ws->addressableName() == "special:minimized") {
+        if (!g_preMinimizeBox.contains(key))
+            g_preMinimizeBox[key] = w->getWindowMainSurfaceBox();
+        return;
+    }
+
+    auto it = g_preMinimizeBox.find(key);
+    if (it == g_preMinimizeBox.end())
+        return;
+
+    CBox saved = it->second;
+    g_preMinimizeBox.erase(it);
+
+    auto tgt = w->layoutTarget();
+    if (!tgt || !g_layoutManager || saved.w <= 20.0 || saved.h <= 20.0)
+        return;
+
+    if (auto mon = w->m_monitor.lock(); mon) {
+        // Leave genuine fullscreen windows (covering full monitor from y == mon.y) alone
+        if (saved.y <= mon->m_position.y && saved.h >= mon->m_size.y)
+            return;
+        const CBox          work   = monitorWorkBox(mon);
+        const SWindowInsets insets = computeWindowInsets(w);
+        saved.y                    = std::max(saved.y, work.y + insets.top);
+    }
+
+    setClientBoxGeom(g_layoutManager.get(), tgt, w, saved);
+    tgt->warpPositionSize();
+}
+
+static IPC::Socket1::SResponse onWinInsetsCmd(const IPC::Socket1::SRequest& req) {
+    uintptr_t targetAddr = 0;
+    if (const auto pos = req.command.find("0x"); pos != std::string::npos) {
+        try {
+            targetAddr = static_cast<uintptr_t>(std::stoull(req.command.substr(pos), nullptr, 16));
+        } catch (...) {
+            targetAddr = 0;
+        }
+    }
+
+    if (targetAddr != 0 && Desktop::windowState()) {
+        for (const auto& w : Desktop::windowState()->windows()) {
+            if (w && reinterpret_cast<uintptr_t>(w.get()) == targetAddr) {
+                const SWindowInsets in = computeWindowInsets(w);
+                return IPC::Socket1::SResponse(std::format("{} {} {} {}",
+                                                           static_cast<long>(std::llround(in.left)),
+                                                           static_cast<long>(std::llround(in.top)),
+                                                           static_cast<long>(std::llround(in.right)),
+                                                           static_cast<long>(std::llround(in.bottom))));
+            }
+        }
+    }
+    return IPC::Socket1::SResponse("");
 }
 
 static void onRenderStage(const Event::SRenderStageEvent& ev) {
@@ -529,35 +640,44 @@ static void hkMoveMouse(Layout::CLayoutManager* self, const Vector2D& mousePos) 
                 std::filesystem::remove(pending.stateFile, ec);
             }
 
-            auto       w         = tgt->window();
-            const CBox clientBox = w->getWindowMainSurfaceBox();
-            const CBox targetBox = tgt->position();
-
-            const double decoExtraW = std::max(0.0, targetBox.w - clientBox.w);
-            const double decoExtraH = std::max(0.0, targetBox.h - clientBox.h);
+            auto                w         = tgt->window();
+            const CBox          clientBox = w->getWindowMainSurfaceBox();
+            const SWindowInsets insets    = computeWindowInsets(w);
 
             double rw = pending.rw;
             double rh = pending.rh;
             if (rw <= 50.0 || rh <= 50.0) {
                 if (auto mon = w->m_monitor.lock(); mon && mon->m_size.x > 100 && mon->m_size.y > 100) {
-                    rw = std::round(mon->m_size.x * 0.70);
-                    rh = std::round(mon->m_size.y * 0.75);
+                    const CBox work = monitorWorkBox(mon);
+                    rw              = std::round(work.w * 0.70);
+                    rh              = std::round((work.h - insets.top - insets.bottom) * 0.75);
                 } else {
                     rw = std::round(clientBox.w * 0.70);
                     rh = std::round(clientBox.h * 0.75);
                 }
             }
 
-            const double newW    = rw + decoExtraW;
-            const double newH    = rh + decoExtraH;
-            const double ratioX  = (targetBox.w > 1.0) ? std::clamp((mousePos.x - targetBox.x) / targetBox.w, 0.08, 0.92) : 0.5;
-            const double offsetY = std::clamp(mousePos.y - targetBox.y, 0.0, std::min(60.0, newH * 0.5));
-            const double newX    = std::round(mousePos.x - ratioX * newW);
-            const double newY    = std::round(mousePos.y - offsetY);
+            // Compute grab offset relative to the true outer top of the window (including Hyprbar + border),
+            // so grabbing inside the 30px Hyprbar titlebar never clamps negative and jumps the window under the top bar.
+            const double outerX  = clientBox.x - insets.left;
+            const double outerY  = clientBox.y - insets.top;
+            const double outerW  = clientBox.w + insets.left + insets.right;
+            const double newOutW = rw + insets.left + insets.right;
+            const double ratioX  = (outerW > 1.0) ? std::clamp((mousePos.x - outerX) / outerW, 0.08, 0.92) : 0.5;
+            const double grabY   = std::clamp(mousePos.y - outerY, 0.0, std::min(60.0, insets.top + rh * 0.5));
+
+            double newOuterX = mousePos.x - ratioX * newOutW;
+            double newOuterY = mousePos.y - grabY;
+            if (auto mon = findMonitorAt(mousePos); mon) {
+                newOuterY = std::max(newOuterY, monitorWorkBox(mon).y);
+            }
+
+            const double newClientX = std::round(newOuterX + insets.left);
+            const double newClientY = std::round(newOuterY + insets.top);
 
             s_inRestoreReentry = true;
             self->endDragTarget();
-            self->setTargetGeom(CBox{newX, newY, newW, newH}, tgt);
+            setClientBoxGeom(self, tgt, w, CBox{newClientX, newClientY, rw, rh});
             tgt->warpPositionSize();
             self->beginDragTarget(tgt, MBIND_MOVE, std::nullopt, pending.exclusive);
             s_inRestoreReentry = false;
@@ -629,17 +749,35 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     if (!g_pBeginDragHook || !g_pMoveMouseHook || !g_pEndDragHook)
         throw std::runtime_error("[border-axis-resize] Could not hook CLayoutManager drag methods");
 
-    if (Event::bus())
-        g_renderListener = Event::bus()->m_events.render.stage.listen([](const Event::SRenderStageEvent& ev) { onRenderStage(ev); });
+    g_pWinInsetsCmd = HyprlandAPI::registerHyprCtlCommand(
+        PHANDLE,
+        IPC::Socket1::SCommand{"wininsets", IPC::Socket1::COMMAND_MATCH_PREFIX, &onWinInsetsCmd});
 
-    return {"border-axis-resize", "KDE/Windows edge & corner snap with preview, drag-to-restore, and single-axis border resize", "local", "1.2"};
+    if (Event::bus()) {
+        g_renderListener = Event::bus()->m_events.render.stage.listen([](const Event::SRenderStageEvent& ev) { onRenderStage(ev); });
+        g_moveWsListener = Event::bus()->m_events.window.moveToWorkspace.listen([](PHLWINDOW w, PHLWORKSPACE ws) { onWindowMoveToWorkspace(w, ws); });
+        g_closeListener  = Event::bus()->m_events.window.close.listen([](PHLWINDOW w) {
+            if (w)
+                g_preMinimizeBox.erase(reinterpret_cast<uintptr_t>(w.get()));
+        });
+    }
+
+    return {"border-axis-resize", "KDE/Windows edge & corner snap with preview, drag-to-restore, and single-axis border resize", "local", "1.3"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
     g_pendingRestore = {};
     clearSnapPreview();
     g_edgeSnap = {};
+    g_preMinimizeBox.clear();
     g_renderListener.reset();
+    g_moveWsListener.reset();
+    g_closeListener.reset();
+
+    if (g_pWinInsetsCmd) {
+        HyprlandAPI::unregisterHyprCtlCommand(PHANDLE, g_pWinInsetsCmd);
+        g_pWinInsetsCmd = nullptr;
+    }
 
     if (g_pBeginDragHook) {
         HyprlandAPI::removeFunctionHook(PHANDLE, g_pBeginDragHook);

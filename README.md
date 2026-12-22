@@ -26,9 +26,12 @@ Stock Hyprland (even in floating mode) has several rough edges for users coming 
    - Dragging a **left/right edge** changes **only width**; dragging a **top/bottom edge** changes **only height**; dragging a **corner** changes **both width and height**.
 5. **Clean Windows-Style Titlebar (`−` `□` `×`)**
    - Hides the accidental tiling button (`◫`) next to `×` so windows never drop onto the background tiling layer without a titlebar.
-6. **Familiar Keyboard Shortcuts (`Win + Arrows`, `Alt + Tab`, `Super + E`, etc.)**
-   - Full Windows Snap state machine via `Win + ← / → / ↑ / ↓` (completely synced with mouse snapping and the `□` button!), `Alt + Tab` that raises the focused window to the top, `Ctrl + Shift + Esc` for task manager (`btop`), `Super + E` for file manager, `Ctrl + Super + ← / →` for virtual desktops, and universal `Super + C` / `Super + V` copy/paste across GUI apps and terminals.
-7. **Auto-Rebuild on Hyprland Updates**
+6. **Quarter PiP & Always-on-Top (`Win + O`)**
+   - Stock Omarchy's `Super + O` uses `float(toggle)`, which accidentally turns already-floating windows into full-screen tiles.
+   - `winpop.sh` guarantees `float(on)`, shrinks large windows into a clean **1/4-screen corner** (or keeps your current size/corner if already compact), and pins them **always-on-top** across workspaces while remaining freely resizable with the mouse and `Win + Arrows`. Pressing `Win + O` again unpins and restores the previous size.
+7. **Familiar Keyboard Shortcuts (`Win + Arrows`, `Alt + Tab`, `Super + E`, etc.)**
+   - Full Windows Snap state machine via `Win + ← / → / ↑ / ↓` (pixel-synced with mouse snapping and the `□` button via `hyprctl wininsets`, with exact geometry preservation across dock minimize/restore!), `Alt + Tab` that raises the focused window to the top, `Ctrl + Shift + Esc` for task manager (`btop`), `Super + E` for file manager, `Ctrl + Super + ← / →` for virtual desktops, and universal `Super + C` / `Super + V` copy/paste across GUI apps and terminals.
+8. **Auto-Rebuild on Hyprland Updates**
    - Automatically recompiles the native C++ plugin on startup whenever `omarchy update` upgrades Hyprland.
 
 ---
@@ -62,7 +65,9 @@ chmod +x install.sh uninstall.sh
 | **Snap Quarter (1/4)** | `Win + ← / →` then `Win + ↑ / ↓` or drag window into any screen corner |
 | **Maximize (Unified Layer)** | `Win + ↑`, click `□`, double-click titlebar, or drag window to top edge |
 | **Restore / Minimize** | `Win + ↓` (restores if maximized, minimizes if normal) or drag maximized titlebar down |
+| **Minimize to Dock** | `Win + Shift + M` |
 | **Show / Hide Minimized** | `Win + M` |
+| **Quarter PiP & Always-on-Top** | `Win + O` (pins in 1/4 corner or keeps compact size; freely resizable; `Win + O` again restores) |
 | **True Fullscreen (Over Bar)** | `Ctrl + Win + F` |
 | **Switch & Raise Window** | `Alt + Tab` |
 | **Move Window to Another Monitor** | `Win + Shift + ← / → / ↑ / ↓` |
@@ -92,7 +97,8 @@ chmod +x install.sh uninstall.sh
 - **Единый слой окон (без «проваливания» `maximized` на фон):** развёрнутые через `□`, двойной клик, `Win + ↑` или перетаскивание вверх окна живут в одном общем стеке с остальными окнами — любое окно в фокусе (кликом или `Alt + Tab`) всегда перекрывает неактивные окна. Поверх вообще всего (включая верхний бар) работает только настоящий полноэкранный режим `Ctrl + Win + F`.
 - **Раздельный ресайз за границы и углы:** исправляет особенность Hyprland, из-за которой перетаскивание за середину левой, правой или нижней грани меняло сразу и ширину, и высоту. Теперь за грань меняется **только одна ось** (ширина или высота), а за уголок — **обе оси**.
 - **Чистый заголовок окна (`−` `□` `×`):** скрыта кнопка тайлинга `◫` рядом с крестиком, чтобы окна случайно не проваливались в фоновый тайлинговый слой без заголовка.
-- **Привычные горячие клавиши Windows:** `Win + стрелки` (полностью синхронизированы с мышкой и кнопкой `□`), `Alt + Tab` с поднятием окна на передний план, `Win + E` (файлы), `Ctrl + Shift + Esc` (`btop`), `Win + L` (блокировка), `Ctrl + Win + ← / →` (соседние рабочие столы), универсальные `Win + C / V` (работают и в браузере, и в терминалах на любой раскладке).
+- **Окно в четверть экрана поверх всех окон (`Win + O`):** сжимает большое окно в аккуратную четверть экрана (или сохраняет текущий размер, если окно уже компактное) и закрепляет поверх всех окон с возможностью свободно менять размер мышью и перекидывать по углам через `Win + стрелки`. Повторное `Win + O` снимает закрепление и возвращает прежний размер.
+- **Привычные горячие клавиши Windows:** `Win + стрелки` (пиксель-в-пиксель синхронизированы с мышкой и кнопкой `□`, без сдвига верхней границы при сворачивании в док и обратно), `Alt + Tab` с поднятием окна на передний план, `Win + E` (файлы), `Ctrl + Shift + Esc` (`btop`), `Win + L` (блокировка), `Ctrl + Win + ← / →` (соседние рабочие столы), универсальные `Win + C / V` (работают и в браузере, и в терминалах на любой раскладке).
 - **Автопересборка при обновлениях:** если `omarchy update` обновит версию Hyprland, скрипт `ensure.sh` автоматически пересоберёт `.so`-плагин при старте сессии.
 
 ### Установка
