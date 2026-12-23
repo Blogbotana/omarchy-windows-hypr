@@ -178,10 +178,14 @@ minimize() {
 }
 
 unminimize() {
-  local wsid
+  local wsid special_open
   wsid=$(jq -r --argjson id "$mon" '.[] | select(.id == $id) | .activeWorkspace.id' <<<"$mons")
+  special_open=$(jq -r --argjson id "$mon" '.[] | select(.id == $id) | .specialWorkspace.name // empty' <<<"$mons")
   [[ $wsid =~ ^[1-9][0-9]*$ ]] || exit 0
-  dispatch "hl.dsp.window.move({window=$selector, workspace=\"$wsid\", follow=true})"
+  dispatch "hl.dsp.window.move({window=$selector, workspace=\"$wsid\", follow=false})"
+  if [[ $special_open == "special:minimized" ]]; then
+    dispatch 'hl.dsp.workspace.toggle_special("minimized")'
+  fi
   dispatch "hl.dsp.focus({window=$selector})"
   dispatch "hl.dsp.window.bring_to_top()"
   exit 0

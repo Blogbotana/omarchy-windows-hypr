@@ -83,37 +83,37 @@ static SEdgeSnapDrag                        g_edgeSnap;
 static bool                                 s_inRestoreReentry = false;
 static std::unordered_map<uintptr_t, CBox>  g_preMinimizeBox;
 
+static CBox logicalClientBox(PHLWINDOW w) {
+    return w ? w->geometricBox(Desktop::View::IGeometric::GEOMETRIC_GOAL) : CBox{};
+}
+
 static SWindowInsets computeWindowInsets(PHLWINDOW w) {
     if (!w)
         return {};
-    const double border    = std::max(0, w->presentation().borderSize());
-    const CBox   clientBox = w->getWindowMainSurfaceBox();
-    const CBox   decoBox   = w->getWindowBoxUnified(Desktop::View::RESERVED_EXTENTS);
+    const double      border = std::max(0, w->presentation().borderSize());
+    const SBoxExtents ext    = w->getWindowExtentsUnified(Desktop::View::RESERVED_EXTENTS);
 
-    // RESERVED_EXTENTS already includes CHyprBorderDecoration (2px) as well as Hyprbar (30px when drawn).
-    // Use std::max(border, res*) so borderSize() is never double-counted.
-    const double resLeft   = std::max(0.0, clientBox.x - decoBox.x);
-    const double resTop    = std::max(0.0, clientBox.y - decoBox.y);
-    const double resRight  = std::max(0.0, (decoBox.x + decoBox.w) - (clientBox.x + clientBox.w));
-    const double resBottom = std::max(0.0, (decoBox.y + decoBox.h) - (clientBox.y + clientBox.h));
-
+    // RESERVED_EXTENTS directly queries active decorations (CHyprBorderDecoration 2px + Hyprbar 30px when drawn)
+    // without subtracting animated boxes, so it stays exact even while slide/popin animations are in flight.
     return {
-        std::round(std::max(border, resLeft)),
-        std::round(std::max(border, resTop)),
-        std::round(std::max(border, resRight)),
-        std::round(std::max(border, resBottom)),
+        std::round(std::max(border, std::max(0.0, ext.topLeft.x))),
+        std::round(std::max(border, std::max(0.0, ext.topLeft.y))),
+        std::round(std::max(border, std::max(0.0, ext.bottomRight.x))),
+        std::round(std::max(border, std::max(0.0, ext.bottomRight.y))),
     };
 }
 
 static void setClientBoxGeom(Layout::CLayoutManager* mgr, SP<Layout::ITarget> tgt, PHLWINDOW w, const CBox& desiredClient) {
     if (!mgr || !tgt || !w)
         return;
+    // Both tgt->position() and GEOMETRIC_GOAL are non-animated logical coordinates.
+    // Never use getWindowMainSurfaceBox() (GEOMETRIC_CURRENT) here, as in-flight workspace/popin animations corrupt offsets.
     const CBox   curTarget = tgt->position();
-    const CBox   curClient = w->getWindowMainSurfaceBox();
-    const double leftOff   = curClient.x - curTarget.x;
-    const double topOff    = curClient.y - curTarget.y;
-    const double extraW    = std::max(0.0, curTarget.w - curClient.w);
-    const double extraH    = std::max(0.0, curTarget.h - curClient.h);
+    const CBox   curGoal   = logicalClientBox(w);
+    const double leftOff   = curGoal.x - curTarget.x;
+    const double topOff    = curGoal.y - curTarget.y;
+    const double extraW    = std::max(0.0, curTarget.w - curGoal.w);
+    const double extraH    = std::max(0.0, curTarget.h - curGoal.h);
 
     const CBox newTargetBox = {
         desiredClient.x - leftOff,
@@ -220,7 +220,7 @@ static void prepareMoveAndSnap(SP<Layout::ITarget> target, bool exclusiveDeviceG
         return;
 
     const Vector2D      mouseNow  = g_pInputManager->getMouseCoordsInternal();
-    const CBox          clientBox = w->getWindowMainSurfaceBox();
+    const CBox          clientBox = logicalClientBox(w);
     const CBox          targetBox = target->position();
     const SWindowInsets insets    = computeWindowInsets(w);
     const std::string   path      = winsnapStatePath(w);
@@ -432,8 +432,17 @@ static void applyEdgeSnapOnRelease(Layout::CLayoutManager* self, const SEdgeSnap
     if (!w)
         return;
 
-    if (mon->m_activeWorkspace && w->m_workspace != mon->m_activeWorkspace)
+    if (mon->m_activeWorkspace && w->m_workspace != mon->m_activeWorkspace) {
+        const bool fromMinimized = w->m_workspace && w->m_workspace->addressableName() == "special:minimized";
+        // Clear pre-minimize restore entry first so onWindowMoveToWorkspace doesn't overwrite our snap geometry.
+        g_preMinimizeBox.erase(reinterpret_cast<uintptr_t>(w.get()));
         w->moveToWorkspace(mon->m_activeWorkspace);
+        w->presentation().clearFloatingOffset();
+        if (fromMinimized && mon->m_activeSpecialWorkspace && mon->m_activeSpecialWorkspace->addressableName() == "special:minimized")
+            mon->setSpecialWorkspace(nullptr);
+    } else {
+        w->presentation().clearFloatingOffset();
+    }
 
     const SWindowInsets insets = computeWindowInsets(w);
     const double        px     = std::round(snap.slotBox.x + insets.left);
@@ -459,9 +468,13 @@ static void onWindowMoveToWorkspace(PHLWINDOW w, PHLWORKSPACE ws) {
     const uintptr_t key = reinterpret_cast<uintptr_t>(w.get());
     if (ws->addressableName() == "special:minimized") {
         if (!g_preMinimizeBox.contains(key))
-            g_preMinimizeBox[key] = w->getWindowMainSurfaceBox();
+            g_preMinimizeBox[key] = logicalClientBox(w);
         return;
     }
+
+    // Clear any stale CFloatingOffset left over from closing special:minimized (Super+M)
+    // when Omarchy's Dock restores the window with `no_anim = 1` (which skips animation-end cleanup in Hyprland 0.57).
+    w->presentation().clearFloatingOffset();
 
     auto it = g_preMinimizeBox.find(key);
     if (it == g_preMinimizeBox.end())
@@ -485,6 +498,8 @@ static void onWindowMoveToWorkspace(PHLWINDOW w, PHLWORKSPACE ws) {
 
     setClientBoxGeom(g_layoutManager.get(), tgt, w, saved);
     tgt->warpPositionSize();
+    w->finishAnimation();
+    w->presentation().clearFloatingOffset();
 }
 
 static IPC::Socket1::SResponse onWinInsetsCmd(const IPC::Socket1::SRequest& req) {
@@ -641,7 +656,7 @@ static void hkMoveMouse(Layout::CLayoutManager* self, const Vector2D& mousePos) 
             }
 
             auto                w         = tgt->window();
-            const CBox          clientBox = w->getWindowMainSurfaceBox();
+            const CBox          clientBox = logicalClientBox(w);
             const SWindowInsets insets    = computeWindowInsets(w);
 
             double rw = pending.rw;
